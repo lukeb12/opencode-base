@@ -4,6 +4,7 @@ import { type ServerCtx, useGlobal } from "@/runtime/server/runtime"
 import { useServer } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
+import { isServerFailed } from "@/runtime/server/health-machine"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { workspaceSelectionDestination } from "@/workspaces/paths"
 import { useTabs } from "@/shell/tabs/tabs"
@@ -45,15 +46,14 @@ export function createComposerProjectControls(props: { draftId: string; worktree
 
   // Servers that are down or still connecting contribute nothing.
   const ready = createMemo(() =>
-    servers.list.filter((connection) => {
-      if (connection.type === "plugin" && connection.state !== "ready") return false
-
-      return global.servers.health[ServerConnection.key(connection)]?.healthy !== false
-    }),
+    servers.visible.filter(
+      (connection) =>
+        !!ServerConnection.http(connection) && !isServerFailed(global.servers.health[ServerConnection.key(connection)]),
+    ),
   )
 
   const projects = createMemo(() => {
-    if (servers.list.length <= 1) return listed(projectServerCtx)
+    if (servers.visible.length <= 1) return listed(projectServerCtx)
 
     return ready().flatMap((connection) => {
       const ctx = global.serverCtx(ServerConnection.key(connection))
@@ -100,10 +100,10 @@ export function createComposerProjectControls(props: { draftId: string; worktree
 
   return createMemo<PromptProjectControls>(() => ({
     available: projects(),
-    servers: servers.list.length > 1 ? ready().map(promptServer) : undefined,
+    servers: servers.visible.length > 1 ? ready().map(promptServer) : undefined,
     directory: location().directory,
     projectID: location().current?.project.id,
-    server: servers.list.length > 1 ? ServerConnection.key(projectServer()) : undefined,
+    server: servers.visible.length > 1 ? ServerConnection.key(projectServer()) : undefined,
     select: selectProject,
     add: addProject,
   }))

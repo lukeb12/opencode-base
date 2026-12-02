@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { Config } from "../src/config.js"
 import { ConfigAgent } from "../src/config/agent.js"
+import { ConfigFlag } from "../src/config/flag.js"
 import { ConfigMCP } from "../src/config/mcp.js"
 import { ConfigPolicy } from "../src/config/policy.js"
 import { ConfigProvider } from "../src/config/provider.js"
@@ -184,5 +185,27 @@ describe("Config.Entry", () => {
     expect(docs.oauth).not.toHaveProperty("client_id")
     expect(encoded.info.providers?.custom).not.toHaveProperty("headers")
     expect(encoded.info.providers?.custom).not.toHaveProperty("canonical")
+  })
+})
+
+test("wildcard switches are reserved flag names", () => {
+  expect(ConfigFlag.registry).not.toHaveProperty("all_flags")
+  expect(ConfigFlag.registry).not.toHaveProperty(ConfigFlag.wildcard)
+})
+
+describe("Config.Patch", () => {
+  test("accepts title model updates, clears, and omits undefined keys", () => {
+    const decode = Schema.decodeUnknownSync(Config.Patch)
+    const encode = Schema.encodeSync(Config.Patch)
+
+    const short = decode({ agents: { title: { model: "anthropic/claude-haiku-5-5" } } })
+    expect(short.agents?.title?.model).toBe("anthropic/claude-haiku-5-5")
+    expect(encode(short)).not.toHaveProperty("shell")
+
+    const cleared = decode({ agents: { title: { model: null } } })
+    expect(cleared.agents?.title?.model).toBeNull()
+    expect(encode(cleared)).toEqual({ agents: { title: { model: null } } })
+
+    expect(() => decode({ agents: { title: { model: "not-a-model-ref" } } })).toThrow()
   })
 })

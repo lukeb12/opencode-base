@@ -44,6 +44,7 @@ export default function NewSessionPage(props: { draftId: string }) {
   const composer = createNewSessionComposerAdapter({
     draftID: props.draftId,
     worktree: workspace.selection.value,
+    root: workspace.project.root,
     branch: workspace.bar.branch,
     submitted: workspace.selection.remember,
     mcp,
@@ -74,8 +75,21 @@ export default function NewSessionPage(props: { draftId: string }) {
       if (!ready) return
 
       // Search projects opened this draft; the picker returns focus to the composer when it closes.
-      if (layout.draft.projectSearch.take()) location()
-      else model.restoreFocus()
+      if (layout.draft.projectSearch.take(props.draftId)) {
+        location()
+
+        return
+      }
+
+      const selection = tabs.takeDraftSelection(props.draftId)
+
+      if (selection) {
+        model.restoreFocus(selection.start, selection.end)
+
+        return
+      }
+
+      model.restoreFocus()
     }),
   )
   createEffect(() => {
