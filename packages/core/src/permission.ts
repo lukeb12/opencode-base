@@ -3,15 +3,19 @@ export * as Permission from "./permission.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { isRecord } from "@opencode/util/record"
 import path from "node:path"
-import { Context, Deferred, Effect, Layer, Option, Schema, Scope } from "effect"
+import { Context, Deferred, Effect, Layer, Option, Schema, Scope, Stream } from "effect"
 import { Permission } from "@opencode/schema/permission"
 import type { Tool } from "@opencode/schema/tool"
 import { Bus } from "./bus.js"
+import { Config } from "./config.js"
 import { Environment } from "./environment/index.js"
 import { Location } from "./location.js"
 import { Machines } from "./machine/machines.js"
+import { ManagedPolicy } from "./managed-policy.js"
 import { Agent } from "./agent.js"
 import { SessionErrors } from "./session/error.js"
+import { SessionEvent } from "./session/event.js"
+import { InteractionSettlement } from "./session/interaction-settlement.js"
 import { SessionSchema } from "./session/schema.js"
 import { SessionStore } from "./session/store.js"
 import { PermissionPolicy } from "./permission/policy.js"
@@ -94,6 +98,14 @@ export class NotFoundError extends Schema.TaggedError<NotFoundError>()("Permissi
   requestID: ID,
 }) {}
 
+export class AlreadyExistsError extends Schema.TaggedError<AlreadyExistsError>()("Permission.AlreadyExistsError", {
+  requestID: ID,
+}) {
+  override get message() {
+    return `Permission request already pending: ${this.requestID}`
+  }
+}
+
 export type Error = BlockedError | CorrectedError
 
 export { type EvaluateOptions, ignoresCase, pathActions } from "./permission/policy.js"
@@ -105,12 +117,7 @@ export const evaluateOptions = Effect.gen(function* () {
   const machines = Option.getOrUndefined(yield* Effect.serviceOption(Machines.Service))
   const isServerLocation =
     (!environment || environment.id === Environment.localID) && location?.workspaceID === undefined
-  const caseInsensitive =
-    environment && !environment.local
-      ? environment.path === path.win32
-      : location?.workspaceID !== undefined
-        ? false
-        : undefined
+  const caseInsensitive = locationCaseInsensitive(environment, location)
   const machineCaseInsensitive =
     isServerLocation && machines
       ? (machine: string) => machines.caseInsensitive(Environment.ID.make(machine))
@@ -121,6 +128,12 @@ export const evaluateOptions = Effect.gen(function* () {
     ...(machineCaseInsensitive ? { machineCaseInsensitive } : {}),
   } satisfies PermissionPolicy.EvaluateOptions
 })
+
+function locationCaseInsensitive(environment?: Environment.Interface, location?: Location.Interface) {
+  if (environment && !environment.local) return environment.caseInsensitive ?? environment.path === path.win32
+  if (location?.workspaceID !== undefined) return false
+  return environment?.caseInsensitive
+}
 
 /**
  * What "Allow always" saves for a web URL: its site, so approving one page doesn't allow every URL. Rules match the URL
@@ -146,7 +159,7 @@ export function isActionDenied(action: string, ...rulesets: Permission.Ruleset[]
 
 export interface Interface {
   readonly close: Effect.Effect<void>
-  readonly ask: (input: AssertInput) => Effect.Effect<AskResult, SessionErrors.NotFoundError>
+  readonly ask: (input: AssertInput) => Effect.Effect<AskResult, SessionErrors.NotFoundError | AlreadyExistsError>
   readonly assert: (input: AssertInput) => Effect.Effect<void, Error | SessionErrors.NotFoundError>
   /** Fails only when the rules deny the request; never asks the user. */
   readonly assertNotDenied: (input: AssertInput) => Effect.Effect<void, BlockedError | SessionErrors.NotFoundError>
@@ -175,6 +188,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const config = yield* Config.Service
     const location = yield* Location.Service
     const agents = yield* Agent.Service
     const sessions = yield* SessionStore.Service
@@ -232,10 +246,14 @@ const layer = Layer.effect(
     }
 
     const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
+      const statements = ManagedPolicy.statements(yield* config.entries())
       const base = yield* configured(input.sessionID, input.agent)
       if (PermissionPolicy.evaluateAll(base, input.action, input.resources, options) === "deny")
         return { effect: "deny" as const, policy: base }
-      const effective = PermissionPolicy.fallback(base, yield* savedPolicy())
+      const policy = ManagedPolicy.toolPolicy(statements, input, options)
+      if (policy?.effect === "deny") return { effect: "deny" as const, message: policy.message, policy: base }
+      const saveDenied = ManagedPolicy.saveDenied(statements, input, options)
+      const effective = saveDenied ? base : PermissionPolicy.fallback(base, yield* savedPolicy())
       const effect = PermissionPolicy.evaluateAll(effective, input.action, input.resources, options)
       const event = yield* hooks.trigger("permission", "evaluate", {
         sessionID: input.sessionID,
@@ -247,8 +265,18 @@ const layer = Layer.effect(
         effect,
       })
       const unattended = yield* Unattended
+      if (event.effect !== "deny" && policy?.effect === "ask") {
+        if (unattended === undefined)
+          return { effect: "ask" as const, message: event.message, policy: effective, required: true }
+        return {
+          effect: "deny" as const,
+          message: `Permission ${input.action} needs approval, and nobody is present to give it`,
+          policy: effective,
+        }
+      }
+      const save = saveDenied ? undefined : input.save
       if (event.effect !== "ask" || unattended === undefined)
-        return { effect: event.effect, message: event.message, policy: effective }
+        return { effect: event.effect, message: event.message, policy: effective, save }
       // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request
       // rather than inheriting the pre-hook `allow` from `effective`.
       const settled =
@@ -276,16 +304,21 @@ const layer = Layer.effect(
         reason: result.message,
       })
 
-    function request(input: AssertInput, message?: string): Request {
+    function request(
+      input: AssertInput,
+      result: { readonly message?: string; readonly required?: boolean; readonly save?: readonly string[] },
+    ): Request {
+      const base = input.metadata && withoutUndefined(input.metadata)
+      const metadata = result.required ? { ...base, required: true } : base
       return {
         id: input.id ?? ID.create(),
         sessionID: input.sessionID,
         action: input.action,
         resources: input.resources,
-        save: input.save,
-        metadata: input.metadata && withoutUndefined(input.metadata),
+        save: result.save,
+        metadata,
         source: row(input.source),
-        message,
+        message: result.message,
       }
     }
 
@@ -298,8 +331,7 @@ const layer = Layer.effect(
             yield* Deferred.fail(deferred, new DeclinedError())
             return item
           }
-          if (pending.has(request.id))
-            return yield* Effect.die(new Error(`Duplicate pending permission ID: ${request.id}`))
+          if (pending.has(request.id)) return yield* new AlreadyExistsError({ requestID: request.id })
           pending.set(request.id, item)
           yield* bus
             .publish(Permission.Event.Asked, request)
@@ -311,7 +343,7 @@ const layer = Layer.effect(
     const ask = Effect.fn("Permission.ask")(function* (input: AssertInput) {
       if (closed) return { id: input.id ?? ID.create(), effect: "deny" as const }
       const result = yield* evaluateInput(input)
-      const value = request(input, result.message)
+      const value = request(input, result)
       if (result.effect === "ask") yield* create(value, input.agent)
       return { id: value.id, effect: result.effect }
     })
@@ -324,7 +356,10 @@ const layer = Layer.effect(
           Effect.gen(function* () {
             if (result.effect === "deny") return yield* blocked(input, result)
             if (result.effect === "allow") return
-            const item = yield* create(request(input, result.message), input.agent)
+            const item = yield* create(request(input, result), input.agent).pipe(
+              // Internal callers never supply a request ID, so a duplicate is a defect here, not caller input.
+              Effect.catchTag("Permission.AlreadyExistsError", (error) => Effect.die(error)),
+            )
             return yield* restore(Deferred.await(item.deferred)).pipe(
               // Deliberate defect tunnel: leaves wrap execution in blanket `mapError`, which
               // must not convert a user's decline into model-facing tool output. The decline
@@ -401,6 +436,7 @@ const layer = Layer.effect(
           if (input.reply !== "always" || !existing.request.save?.length) return
 
           for (const [id, item] of pending) {
+            if (item.request.metadata?.required === true) continue
             const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
               Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
             )
@@ -429,6 +465,14 @@ const layer = Layer.effect(
       return Array.from(pending.values(), (item) => item.request).filter((request) => request.sessionID === sessionID)
     })
 
+    // Standalone asks have no awaiting fiber, so a Session delete must reject them at the owner.
+    yield* bus.subscribe(SessionEvent.Deleted).pipe(
+      Stream.runForEach((event) =>
+        InteractionSettlement.settle({ sessionID: event.data.sessionID, permission: { forSession, reply } }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+
     return Service.of({ ask, assert, assertNotDenied, allows, reply, get, forSession, list, nested, close })
   }),
 )
@@ -448,6 +492,7 @@ export const node = makeLocationNode({
   layer,
   deps: [
     Bus.node,
+    Config.node,
     Environment.node,
     Location.node,
     Machines.node,
